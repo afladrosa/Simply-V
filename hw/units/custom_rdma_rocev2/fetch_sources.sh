@@ -20,7 +20,7 @@ IP_NAME=$( basename $(dirname $( realpath ${BASH_SOURCE[0]} ) ))
 mkdir -p rtl
 
 # Clone repo
-GIT_URL=${RDMA_GIT_URL:-https://github.com/Pinosz/SimplyV_Custom_RDMA.git}
+GIT_URL=${RDMA_GIT_URL:-git@github.com:DOTTORM5/SimplyV_Custom_RDMA.git}
 GIT_BRANCH=main
 # TODO: pin to the commit holding ext/ (RDMA WRITE responder) and the R_Key fix of RoCE_rtr_read_module once pushed
 GIT_COMMIT=${RDMA_GIT_COMMIT:-main}
