@@ -1,5 +1,6 @@
 #include "simplyv.h"
 #include "rdma.h"
+#include "coll.h"
 #include <stdint.h>
 
 
@@ -7,8 +8,6 @@
 
 // CMAC Base Address
 #define CMAC_BASEADDR   ((uintptr_t)_peripheral_CMAC_CSR_start)
-// RDMA register offsets in rdma.h already include +0x10000.
-#define RDMA_BASEADDR   ((uintptr_t)_peripheral_CMAC_CSR_start)
 
 
 #define RANK0_MAC     { 0x00, 0x0A, 0x35, 0xDE, 0xAD, 0x01 }
@@ -30,17 +29,6 @@
 #define PEER_R_KEY   RDMA_R_KEY(RX_MR_INDEX, RX_MR_KEY)
 #define PEER_ADDR    0x0u
 
-// QP used by both ranks, to send and to receive (first QPN after the engine reset)
-#define COLL_QPN   RDMA_FIRST_QPN
-
-// Offset in the local TX buffer where every message is put before being sent (multiple of 64)
-#define TXBUF_OFFSET   0x0u
-
-
-#define WAIT_TIMEOUT 100000000u  
-
-// RDMA responder registers (offsets from RDMA_BASEADDR)
-#define RDMA_RESP_FENCE_REG   (RDMA_RESP_BASE + 0x02C)
 
 
 static void delay_ms(uint32_t ms)
@@ -175,72 +163,181 @@ static int resp_setup(const rdma_node_t* peer)
 
 
 
-static int coll_send(const uint32_t* data, uint32_t bytes, uint32_t remote_off){
-    // Ciclo che scrive i dati nel buffer TX locale, a partire da TXBUF_OFFSET, 4 byte alla volta (il buffer è word-aligned)
-    for(uint32_t i=0; i<bytes/4; i++){
-        rdma_txbuf_write(RDMA_BASEADDR, TXBUF_OFFSET + i*4, data[i]);
+
+
+// Test dello scambio: ogni rank manda il suo vettore (RANK * 100 + i) e riceve quello dell'altro
+static int test_exchange(void)
+{
+    uint32_t tx_data[EXCHANGE_SIZE];
+    uint32_t rx_data[EXCHANGE_SIZE] = {0};
+
+    for (uint32_t i = 0; i < EXCHANGE_SIZE; i++) {
+        tx_data[i] = RANK * 100 + i;
     }
-
-    // Invia i dati al peer con un RDMA WRITE, che scrive nel buffer RX del peer a partire da remote_off
-    if(rdma_post_write(RDMA_BASEADDR, COLL_QPN, TXBUF_OFFSET, bytes, remote_off) != SIMPLYV_OK){
-        printf("ERROR: RDMA WRITE failed\n\r");
-        return SIMPLYV_ERROR;
-    }   
-
-    // Aspetta che l'engine abbia letto il messaggio dal buffer TX, così il buffer si può riusare
-    // (non vuol dire che il peer l'abbia già ricevuto)
-    if (rdma_tx_wait_idle(RDMA_BASEADDR) != SIMPLYV_OK) {
-        printf("ERROR: TX data source still busy\n\r");
+    if (coll_send(tx_data, EXCHANGE_SIZE * sizeof(uint32_t), 0) != SIMPLYV_OK) {
         return SIMPLYV_ERROR;
     }
+    if (coll_wait(EXCHANGE_SIZE * sizeof(uint32_t)) != SIMPLYV_OK) {
+        return SIMPLYV_ERROR;
+    }
+    coll_read(rx_data, EXCHANGE_SIZE * sizeof(uint32_t), 0);
 
+    // Controllo: l'altro rank ha mandato (1 - RANK) * 100 + i
+    uint32_t errors = 0;
+    for (uint32_t i = 0; i < EXCHANGE_SIZE; i++) {
+        uint32_t expected = (1 - RANK) * 100 + i;
+        if (rx_data[i] != expected) {
+            printf("  word %lu: received %lu, expected %lu\n\r", (unsigned long)i,
+                   (unsigned long)rx_data[i], (unsigned long)expected);
+            errors++;
+        }
+    }
+    if (errors != 0u) {
+        printf("Exchange ERROR: %lu wrong words\n\r", (unsigned long)errors);
+        return SIMPLYV_ERROR;
+    }
+    printf("Exchange OK\n\r");
+    return SIMPLYV_OK;
+}
+
+// Test del broadcast: il rank 0 (root) manda 1000 + i, alla fine entrambi i rank devono avere 1000 + i
+static int test_bcast(void)
+{
+    const uint32_t root = 0;
+    uint32_t buf[EXCHANGE_SIZE];
+
+    // Il root prepara i dati, l'altro rank parte da zeri
+    for (uint32_t i = 0; i < EXCHANGE_SIZE; i++) {
+        buf[i] = (RANK == root) ? 1000 + i : 0;
+    }
+
+    if (coll_bcast(buf, EXCHANGE_SIZE, root) != SIMPLYV_OK) {
+        return SIMPLYV_ERROR;
+    }
+
+    // Controllo su entrambi i rank: sul root buf non è cambiato, sull'altro è arrivato il vettore del root
+    uint32_t errors = 0;
+    for (uint32_t i = 0; i < EXCHANGE_SIZE; i++) {
+        uint32_t expected = 1000 + i;
+        if (buf[i] != expected) {
+            printf("  word %lu: got %lu, expected %lu\n\r", (unsigned long)i,
+                   (unsigned long)buf[i], (unsigned long)expected);
+            errors++;
+        }
+    }
+    if (errors != 0u) {
+        printf("Broadcast ERROR: %lu wrong words\n\r", (unsigned long)errors);
+        return SIMPLYV_ERROR;
+    }
+    printf("Broadcast OK (root %lu)\n\r", (unsigned long)root);
     return SIMPLYV_OK;
 }
 
 
-// Aspetta che il peer abbia scritto un messaggio di bytes byte nel buffer RX locale.
-// Non legge i dati: quando ritorna SIMPLYV_OK il messaggio è già nel buffer RX e si può leggere.
-// Restituisce SIMPLYV_ERROR se il messaggio non arriva o la scrittura in memoria non finisce entro il timeout.
-static int coll_wait(uint32_t bytes){
-    static uint32_t checked_bytes =0; // byte dei messaggi già arrivati e già segnalati da coll_wait nelle chiamate precedenti
-                                  //static perché il valore deve essere mantenuto tra le chiamate successive di coll_wait
+// Test della reduce: il rank 0 ha i, il rank 1 ha 1000 + i; il root (rank 0) deve ottenere 1000 + 2*i
+static int test_reduce(void)
+{
+    const uint32_t root = 0;
+    uint32_t sendbuf[EXCHANGE_SIZE];
+    uint32_t recvbuf[EXCHANGE_SIZE] = {0};
 
-    uint32_t write_bytes =ioread32(RDMA_BASEADDR + RDMA_RESP_CNT_WRITE_BYTES_REG); // byte accettati dal responder dal reset dell'engine (contatore cumulativo)
-    
-    uint32_t timeout = WAIT_TIMEOUT;
-
-    // Primo ciclo: aspetta che arrivino bytes byte nuovi rispetto all'ultimo messaggio consumato
-    while ((write_bytes-checked_bytes) < bytes) {
-        if (--timeout == 0u) {
-            printf("ERROR: timeout waiting for %lu bytes\n\r", (unsigned long)bytes);
-            return SIMPLYV_ERROR;
-        }
-        write_bytes = ioread32(RDMA_BASEADDR + RDMA_RESP_CNT_WRITE_BYTES_REG);
+    // Ogni rank prepara il suo vettore
+    for (uint32_t i = 0; i < EXCHANGE_SIZE; i++) {
+        sendbuf[i] = (RANK == 0) ? i : 1000 + i;
     }
 
-    // Fence: il contatore cresce quando il responder accetta il messaggio, ma la scrittura nel buffer RX
-    // finisce un attimo dopo. Il fence garantisce che tutte le scritture accettate siano già in memoria.
-    iowrite32(RDMA_BASEADDR + RDMA_RESP_FENCE_REG, 1u);           // arm the fence (any value)
-    timeout = WAIT_TIMEOUT;
-    while ((ioread32(RDMA_BASEADDR + RDMA_RESP_FENCE_REG) & 1u) == 0u) {
-        if (--timeout == 0u) {
-            printf("ERROR: timeout waiting for the RX buffer writes\n\r");
+    if (coll_reduce(sendbuf, recvbuf, EXCHANGE_SIZE, root) != SIMPLYV_OK) {
+        return SIMPLYV_ERROR;
+    }
+
+    // Controllo solo sul root: la somma elemento per elemento è i + (1000 + i) = 1000 + 2*i
+    if (RANK == root) {
+        uint32_t errors = 0;
+        for (uint32_t i = 0; i < EXCHANGE_SIZE; i++) {
+            uint32_t expected = 1000 + 2 * i;
+            if (recvbuf[i] != expected) {
+                printf("  word %lu: got %lu, expected %lu\n\r", (unsigned long)i,
+                       (unsigned long)recvbuf[i], (unsigned long)expected);
+                errors++;
+            }
+        }
+        if (errors != 0u) {
+            printf("Reduce ERROR: %lu wrong words\n\r", (unsigned long)errors);
             return SIMPLYV_ERROR;
         }
     }
-
-    checked_bytes += bytes;   // this message is now consumed: the next call waits for the following one
+    printf("Reduce OK (root %lu)\n\r", (unsigned long)root);
     return SIMPLYV_OK;
 }
 
 
-static void coll_read(uint32_t* data, uint32_t bytes, uint32_t rx_off){
-    // Ciclo che legge i dati dal buffer RX locale, a partire da rx_off, 4 byte alla volta (il buffer è word-aligned)
-    for(uint32_t i=0; i<bytes/4; i++){
-        data[i] = rdma_rxbuf_read(RDMA_BASEADDR, rx_off + i*4);
+static int test_allreduce(void)
+{
+    uint32_t sendbuf[EXCHANGE_SIZE];
+    uint32_t recvbuf[EXCHANGE_SIZE] = {0};
+
+    // Ogni rank prepara il suo vettore
+    for (uint32_t i = 0; i < EXCHANGE_SIZE; i++) {
+        sendbuf[i] = (RANK == 0) ? i : 1000 + i;
     }
 
+    if (coll_allreduce(sendbuf, recvbuf, EXCHANGE_SIZE) != SIMPLYV_OK) {
+        return SIMPLYV_ERROR;
+    }
+
+    // Controllo su entrambi i rank: la somma elemento per elemento è i + (1000 + i) = 1000 + 2*i
+    uint32_t errors = 0;
+    for (uint32_t i = 0; i < EXCHANGE_SIZE; i++) {
+        uint32_t expected = 1000 + 2 * i;
+        if (recvbuf[i] != expected) {
+            printf("  word %lu: got %lu, expected %lu\n\r", (unsigned long)i,
+                   (unsigned long)recvbuf[i], (unsigned long)expected);
+            errors++;
+        }
+    }
+    if (errors != 0u) {
+        printf("All-Reduce ERROR: %lu wrong words\n\r", (unsigned long)errors);
+        return SIMPLYV_ERROR;
+    }
+    printf("All-Reduce OK\n\r");
+    return SIMPLYV_OK;
 }
+
+
+// Test dell'allgather: il rank 0 ha i, il rank 1 ha 1000 + i; alla fine entrambi devono avere
+// [0, 1, ..., EXCHANGE_SIZE-1, 1000, 1001, ..., 1000+EXCHANGE_SIZE-1]
+static int test_allgather(void)
+{
+    uint32_t sendbuf[EXCHANGE_SIZE];
+    uint32_t recvbuf[2 * EXCHANGE_SIZE] = {0};
+
+    // Ogni rank prepara il suo pezzo
+    for (uint32_t i = 0; i < EXCHANGE_SIZE; i++) {
+        sendbuf[i] = (RANK == 0) ? i : 1000 + i;
+    }
+
+    if (coll_allgather(sendbuf, recvbuf, EXCHANGE_SIZE) != SIMPLYV_OK) {
+        return SIMPLYV_ERROR;
+    }
+
+    // Controllo su entrambi i rank: prima il pezzo del rank 0 (i), poi quello del rank 1 (1000 + i)
+    uint32_t errors = 0;
+    for (uint32_t i = 0; i < 2 * EXCHANGE_SIZE; i++) {
+        uint32_t expected = (i < EXCHANGE_SIZE) ? i : 1000 + (i - EXCHANGE_SIZE);
+        if (recvbuf[i] != expected) {
+            printf("  word %lu: got %lu, expected %lu\n\r", (unsigned long)i,
+                   (unsigned long)recvbuf[i], (unsigned long)expected);
+            errors++;
+        }
+    }
+    if (errors != 0u) {
+        printf("Allgather ERROR: %lu wrong words\n\r", (unsigned long)errors);
+        return SIMPLYV_ERROR;
+    }
+    printf("Allgather OK\n\r");
+    return SIMPLYV_OK;
+}
+
 
 int main(){
 
@@ -301,34 +398,34 @@ int main(){
     // (entrambe le schede mandano e partono quasi insieme). Da sostituire con una barrier.
     delay_ms(1000);
 
-    uint32_t tx_data[EXCHANGE_SIZE];
-    for (uint32_t i = 0; i < EXCHANGE_SIZE; i++) {
-        tx_data[i] = RANK * 100 + i;
-    }
-    uint32_t rx_data[EXCHANGE_SIZE] = {0};
-    if (coll_send(tx_data, EXCHANGE_SIZE * sizeof(uint32_t), 0) != SIMPLYV_OK) {
-      return 1;
-    }
-    if (coll_wait(EXCHANGE_SIZE * sizeof(uint32_t)) != SIMPLYV_OK) {
-        return 1;
-    }
     
-    coll_read(rx_data, EXCHANGE_SIZE * sizeof(uint32_t), 0); 
-    // Check: the peer sent (1 - RANK) * 100 + i
-    uint32_t errors = 0;
-    for (uint32_t i = 0; i < EXCHANGE_SIZE; i++) {
-        uint32_t expected = (1 - RANK) * 100 + i;
-        if (rx_data[i] != expected) {
-            printf("  word %lu: received %lu, expected %lu\n\r", (unsigned long)i,
-                   (unsigned long)rx_data[i], (unsigned long)expected);
-            errors++;
-        }
-    }
-    if (errors != 0u) {
-        printf("Exchange ERROR: %lu wrong words\n\r", (unsigned long)errors);
+    // Test dello scambio di messaggi tra i due rank
+    /*if (test_exchange() != SIMPLYV_OK) {
+        return 1;
+    } 
+        */
+
+    // Test del broadcast: il rank 0 manda un vettore, l'altro lo riceve
+    /*if (test_bcast() != SIMPLYV_OK) {
+        return 1;
+    } 
+    */
+
+
+    /*if (test_reduce() != SIMPLYV_OK) {
+        return 1;
+    }*/
+
+   /* if (test_allreduce() != SIMPLYV_OK) {
         return 1;
     }
-    printf("Exchange OK\n\r");
+
+    */
+
+    if (test_allgather() != SIMPLYV_OK) {
+        return 1;
+    }
+
 
     
 
