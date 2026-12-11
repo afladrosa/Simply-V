@@ -400,16 +400,17 @@ int main(){
 
     
     // Test dello scambio di messaggi tra i due rank
-    if (test_exchange() != SIMPLYV_OK) {
+    /*if (test_exchange() != SIMPLYV_OK) {
         return 1;
     } 
+        */
         
 
     // Test del broadcast: il rank 0 manda un vettore, l'altro lo riceve
-    /*if (test_bcast() != SIMPLYV_OK) {
+    if (test_bcast() != SIMPLYV_OK) {
         return 1;
     } 
-    */
+    
 
 
     /*if (test_reduce() != SIMPLYV_OK) {
